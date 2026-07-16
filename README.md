@@ -1,87 +1,64 @@
-# Welcome to React Router!
+# Reproducing Issue #15287: Writable Closed Crash
 
-A modern, production-ready template for building full-stack React applications using React Router.
+Minimal React Router app reproduction for
+[remix-run/react-router#15287](https://github.com/remix-run/react-router/issues/15287).
 
-[![Open in StackBlitz](https://developer.stackblitz.com/img/open_in_stackblitz.svg)](https://stackblitz.com/github/remix-run/react-router-templates/tree/main/default)
+The `` route runs `writeReadableStreamToWritable` from `@react-router/node`
+inside a React Router loader. It writes a slow `ReadableStream` to a fake
+`Writable` that emits `close` mid-stream. In vulnerable versions, the helper
+removes its `error` listener during cleanup and then calls `writable.destroy(error)`,
+which emits an unhandled `error` event on the next tick and crashes the process.
 
-## Features
+## Reproduce
 
-- 🚀 Server-side rendering
-- ⚡️ Hot Module Replacement (HMR)
-- 📦 Asset bundling and optimization
-- 🔄 Data loading and mutations
-- 🔒 TypeScript by default
-- 🎉 TailwindCSS for styling
-- 📖 [React Router docs](https://reactrouter.com/)
-
-## Getting Started
-
-### Installation
-
-Install the dependencies:
+Terminal 1:
 
 ```bash
 npm install
-```
-
-### Development
-
-Start the development server with HMR:
-
-```bash
-npm run dev
-```
-
-Your application will be available at `http://localhost:5173`.
-
-## Building for Production
-
-Create a production build:
-
-```bash
 npm run build
+npm start
 ```
 
-## Deployment
-
-### Docker Deployment
-
-To build and run using Docker:
+Terminal 2:
 
 ```bash
-docker build -t my-app .
-
-# Run the container
-docker run -p 3000:3000 my-app
+npm test
 ```
 
-The containerized application can be deployed to any platform that supports Docker, including:
+Expected result: the client request fails with `ECONNRESET`, and the app server
+exits with code 1.
 
-- AWS ECS
-- Google Cloud Run
-- Azure Container Apps
-- Digital Ocean App Platform
-- Fly.io
-- Railway
-
-### DIY Deployment
-
-If you're familiar with deploying Node applications, the built-in app server is production-ready.
-
-Make sure to deploy the output of `npm run build`
+Example server output:
 
 ```
-├── package.json
-├── package-lock.json (or pnpm-lock.yaml, or bun.lockb)
-├── build/
-│   ├── client/    # Static assets
-│   └── server/    # Server-side code
+[repro] Starting deterministic in-app reproduction for #15287
+[repro] Caught write failure; vulnerable versions crash from the next-tick writable error. Error: Writable closed before stream finished
+Error: Writable closed before stream finished
+    at Writable.onClose (@react-router/node/dist/index.js:160:26)
+    ...
 ```
 
-## Styling
+## How It Works
 
-This template comes with [Tailwind CSS](https://tailwindcss.com/) already configured for a simple default starting experience. You can use whatever CSS framework you prefer.
+The route loader in `app/routes/index.tsx` calls `writeReadableStreamToWritable`
+with:
 
----
+1. A **slow `ReadableStream`** (1 chunk per second) so the pump loop spends most
+   of its time awaiting `reader.read()`.
+2. A **custom `Writable`** that emits `'close'` after 1.5 seconds, simulating a
+   client disconnecting mid-stream.
 
-Built with ❤️ using React Router.
+This triggers the exact crash sequence:
+
+1. `'close'` fires on the writable → `onClose()` → `reject(new Error('Writable closed…'))` → **`cleanup()` removes the `'error'` listener**
+2. The rejected race promise propagates → catch block runs
+3. Catch calls `writable.destroy(error)` → Node's stream internals emit `'error'` on the next tick
+4. **No `'error'` listener exists** (removed in step 1) → Node raises `uncaughtException` → **process exits with code 1**
+
+## Root Cause
+
+In `monitorWritableError`, `cleanup()` is called inside `reject()` — which runs
+synchronously when `'close'` fires. This removes the `'error'` listener from the
+writable. Then, in the `writeReadableStreamToWritable` catch block,
+`writable.destroy(error)` emits `'error'` via `process.nextTick`. Since the
+listener was already removed, this becomes an unhandled `'error'` event.
